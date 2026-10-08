@@ -215,3 +215,5 @@ testSpacesOnMaze(CardinalPath)
 testUpdateRebuildsSpaces()
 testJpsMatchesAStar(DiagonalPath)
 testJpsMatchesAStar(CardinalPath)
+
+import test_terrains

@@ -20,3 +20,5 @@ nimcache
 # Project specific ignores.
 out
 *.html
+
+tmp/
