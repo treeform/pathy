@@ -37,7 +37,7 @@ type
 
   EdgeLink* = object
     open*: bool
-    layer*, x*, z*: int  # target tile when open
+    layer*, x*, z*: int  # Target tile when open.
 
   PathPoint* = object
     ## Stores one path center in exact 1/32-tile units.
@@ -107,6 +107,7 @@ type
     ## Immutable terrain topology and reusable search buffers for one map.
     layers*: seq[TerrainLayer]
     layerWalkable*: seq[seq[bool]]
+    surfaceWalkable: seq[seq[bool]]
     layerNodeOffsets: seq[int]
     nodeLayers, nodeXs, nodeZs: seq[int]
     nodePathXs, nodePathYs, nodePathZs: seq[int32]
@@ -183,14 +184,14 @@ proc isSteep(firstDelta, secondDelta: int64): bool {.inline.} =
     MaximumSlopeTangentSquaredDenominator >
     64'i64 * MaximumSlopeTangentSquaredNumerator
 
-proc computeWalkable(layer: TerrainLayer): seq[bool] =
+proc computeWalkable(layer: TerrainLayer, ignoreProps = false): seq[bool] =
   ## A tile is walkable when it exists, isn't force-marked impassable, and
   ## neither of its top triangles exceeds the slope limit.
   result = newSeq[bool](layer.tiles.len)
   if layer.water:
     return  # Water never links to another layer.
   for i, t in layer.tiles:
-    if not t.exists or t.impassable:
+    if not t.exists or (not ignoreProps and t.impassable):
       continue
     let
       h = t.tops
@@ -210,10 +211,12 @@ proc nodeIndex(space: TerrainSpace, layerIndex, x, z: int): int {.inline.} =
 proc computeWalkable(space: TerrainSpace) =
   ## Refills walkability and flat pathfinding caches after layer edits.
   space.layerWalkable = newSeq[seq[bool]](space.layers.len)
+  space.surfaceWalkable = newSeq[seq[bool]](space.layers.len)
   space.layerNodeOffsets = newSeq[int](space.layers.len + 1)
   var totalNodes = 0
   for i, layer in space.layers:
     space.layerWalkable[i] = computeWalkable(layer)
+    space.surfaceWalkable[i] = computeWalkable(layer, ignoreProps = true)
     space.layerNodeOffsets[i] = totalNodes
     totalNodes += layer.tiles.len
   space.layerNodeOffsets[space.layers.len] = totalNodes
@@ -294,7 +297,8 @@ proc isWalkable*(space: TerrainSpace, layerIndex, x, z: int): bool =
     space.layerWalkable[layerIndex][z * space.layers[layerIndex].width + x]
 
 proc computeEdgeLink(
-    space: TerrainSpace, layerIndex, x, z, direction: int
+    space: TerrainSpace, layerIndex, x, z, direction: int,
+    precise = false
 ): EdgeLink =
   ## Computes one uncached walkable connection between tile edges.
   let
@@ -341,7 +345,10 @@ proc computeEdgeLink(
         of 1: layer.tiles[i].connectedSouth
         of 2: layer.tiles[ni].connectedEast
         else: layer.tiles[ni].connectedSouth
-    if space.layerWalkable[layerIndex][ni] and connected and
+    let open =
+      if precise: space.surfaceWalkable[layerIndex][ni]
+      else: space.layerWalkable[layerIndex][ni]
+    if open and connected and
         myA == layer.tiles[ni].tops[indexA] and
         myB == layer.tiles[ni].tops[indexB]:
       return EdgeLink(open: true, layer: layerIndex, x: nx, z: nz)
@@ -359,7 +366,10 @@ proc computeEdgeLink(
     if lx < 0 or lx >= other.width or lz < 0 or lz >= other.depth:
       continue
     let i = lz * other.width + lx
-    if space.layerWalkable[li][i] and
+    let open =
+      if precise: space.surfaceWalkable[li][i]
+      else: space.layerWalkable[li][i]
+    if open and
         myA == other.tiles[i].tops[indexA] and
         myB == other.tiles[i].tops[indexB]:
       return EdgeLink(open: true, layer: li, x: lx, z: lz)
@@ -589,12 +599,11 @@ proc prepareLandmarks*(space: TerrainSpace) =
 proc searchEdges(space: TerrainSpace, query: PathQuery): PathKeys =
   ## Four-neighbour A* over cached edge links, including ramps.
   let customWalk = not query.walkable.isNil
-  if (
-      not isWalkable(space,
-        query.startLayer, query.startX, query.startZ
-      ) or       not isWalkable(space,
-        query.finishLayer, query.finishX, query.finishZ
-      )):
+  if not space.isWalkable(
+      query.startLayer, query.startX, query.startZ
+    ) or not space.isWalkable(
+      query.finishLayer, query.finishX, query.finishZ
+    ):
     space.pathResultKeys.setLen(0)
     return
   let
@@ -636,7 +645,7 @@ proc searchEdges(space: TerrainSpace, query: PathQuery): PathKeys =
     discovery = 0
     found = false
     bestKey = startKey
-    bestHeuristic = distanceToGoal(startKey)
+    bestHeuristic = lowerBound(startKey)
   space.push(FrontierNode(key: startKey))
   space.pathSeen[startKey] = generation
   space.pathCosts[startKey] = 0
@@ -720,9 +729,13 @@ proc searchEdges(space: TerrainSpace, query: PathQuery): PathKeys =
     return
   reconstruct(space, startKey, if found: goalKey else: bestKey)
 
+proc preciseLineClear(space: TerrainSpace, a, b: PathTile): bool
+  ## Checks terrain seams while a caller validates exact obstacle shapes.
+
 proc lineClear*(
     space: TerrainSpace, a, b: PathTile, walkable: PathWalkable = nil
 ): bool
+  ## Checks cell centers against terrain seams and runtime tile blockers.
 
 proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
   ## Searches eight neighbours on one layer with caller-defined costs.
@@ -799,7 +812,12 @@ proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
         continue
       let first = PathTile(layer: li.int32, x: x.int32, z: z.int32)
       let last = PathTile(layer: li.int32, x: nextX.int32, z: nextZ.int32)
-      if not space.lineClear(first, last):
+      let connected =
+        if query.cutCorners and query.clearance != nil:
+          space.preciseLineClear(first, last)
+        else:
+          space.lineClear(first, last)
+      if not connected:
         continue
       if query.clearance != nil and not query.clearance(
         PathTile(layer: li.int32, x: x.int32, z: z.int32),
@@ -851,8 +869,10 @@ proc searchPath(space: TerrainSpace, query: PathQuery): PathKeys =
   if query.orthogonalCost < 0 or query.diagonalCost < 0 or
       query.maxExpansions < 0:
     raise newException(PathyError, "Path costs and budgets cannot be negative.")
-  if query.diagonalCost > 0 and query.diagonalCost <
-      (if query.orthogonalCost > 0: query.orthogonalCost else: PathUnitsPerTile):
+  let cardinalCost =
+    if query.orthogonalCost > 0: query.orthogonalCost
+    else: PathUnitsPerTile
+  if query.diagonalCost > 0 and query.diagonalCost < cardinalCost:
     raise newException(PathyError, "Diagonal cost must cover a cardinal step.")
   if not inLayer(space, query.startLayer, query.startX, query.startZ) or
       not inLayer(space, query.finishLayer, query.finishX, query.finishZ):
@@ -879,12 +899,17 @@ proc worldPathTile(
 proc stepPathTile(
     space: TerrainSpace,
     tile: PathTile,
-    direction: int
+    direction: int,
+    precise = false
 ): tuple[open: bool, next: PathTile] =
   ## One edge crossing, possibly onto another layer.
-  let link = space.edgeLink(
-    int(tile.layer), int(tile.x), int(tile.z), direction
-  )
+  let link =
+    if precise:
+      space.computeEdgeLink(
+        int(tile.layer), int(tile.x), int(tile.z), direction, precise = true
+      )
+    else:
+      space.edgeLink(int(tile.layer), int(tile.x), int(tile.z), direction)
   if link.open:
     (true, PathTile(
       layer: int32(link.layer),
@@ -895,24 +920,35 @@ proc stepPathTile(
     (false, tile)
 
 proc pathOpen(
-    space: TerrainSpace, tile: PathTile, walkable: PathWalkable
+    space: TerrainSpace, tile: PathTile, walkable: PathWalkable,
+    precise = false
 ): bool {.inline.} =
   ## Applies the optional runtime occupancy filter without a closure.
-  space.isWalkable(int(tile.layer), int(tile.x), int(tile.z)) and
-    (walkable == nil or walkable(int(tile.layer), int(tile.x), int(tile.z)))
+  let
+    layer = int(tile.layer)
+    x = int(tile.x)
+    z = int(tile.z)
+  if not space.inLayer(layer, x, z):
+    return false
+  let open =
+    if precise: space.surfaceWalkable[layer][z * space.layers[layer].width + x]
+    else: space.layerWalkable[layer][z * space.layers[layer].width + x]
+  open and (walkable == nil or walkable(layer, x, z))
 
-proc lineClear*(
+proc traceLine(
     space: TerrainSpace,
     a, b: PathTile,
     start, finish: tuple[x, z: int64],
     unitsPerTile: int64,
-    walkable: PathWalkable = nil
+    walkable: PathWalkable,
+    precise: bool
 ): bool =
   ## Traces exact positions in global tile space through terrain and occupancy.
   ## Layer changes follow edges; exact corners require both crossing routes.
   if unitsPerTile <= 0:
     raise newException(PathyError, "Line coordinates need positive tile units.")
-  if not pathOpen(space, a, walkable) or not pathOpen(space, b, walkable):
+  if not pathOpen(space, a, walkable, precise) or
+      not pathOpen(space, b, walkable, precise):
     return false
   var node = a
   let
@@ -970,22 +1006,23 @@ proc lineClear*(
         else: left > right
     if corner:
       let
-        viaX = stepPathTile(space, node, dirX)
+        viaX = stepPathTile(space, node, dirX, precise)
         viaXZ =
-          if viaX.open: stepPathTile(space, viaX.next, dirZ)
+          if viaX.open: stepPathTile(space, viaX.next, dirZ, precise)
           else: viaX
-        viaZ = stepPathTile(space, node, dirZ)
+        viaZ = stepPathTile(space, node, dirZ, precise)
         viaZX =
-          if viaZ.open: stepPathTile(space, viaZ.next, dirX)
+          if viaZ.open: stepPathTile(space, viaZ.next, dirX, precise)
           else: viaZ
       if not (
         viaX.open and viaXZ.open and viaZ.open and viaZX.open
       ):
         return false
-      if not pathOpen(space, viaX.next, walkable) or
-          not pathOpen(space, viaZ.next, walkable) or
-          not pathOpen(space, viaXZ.next, walkable) or
-          not pathOpen(space, viaZX.next, walkable):
+      if not pathOpen(space, viaX.next, walkable, precise) or
+          not pathOpen(space, viaZ.next, walkable, precise):
+        return false
+      if not pathOpen(space, viaXZ.next, walkable, precise) or
+          not pathOpen(space, viaZX.next, walkable, precise):
         return false
       if viaXZ.next != viaZX.next:
         return false
@@ -995,15 +1032,17 @@ proc lineClear*(
       nextX += unitsPerTile
       nextZ += unitsPerTile
     elif takeX:
-      let crossing = stepPathTile(space, node, dirX)
-      if not crossing.open or not pathOpen(space, crossing.next, walkable):
+      let crossing = stepPathTile(space, node, dirX, precise)
+      if not crossing.open or
+          not pathOpen(space, crossing.next, walkable, precise):
         return false
       node = crossing.next
       tileX += stepX
       nextX += unitsPerTile
     elif takeZ:
-      let crossing = stepPathTile(space, node, dirZ)
-      if not crossing.open or not pathOpen(space, crossing.next, walkable):
+      let crossing = stepPathTile(space, node, dirZ, precise)
+      if not crossing.open or
+          not pathOpen(space, crossing.next, walkable, precise):
         return false
       node = crossing.next
       tileZ += stepZ
@@ -1011,6 +1050,30 @@ proc lineClear*(
     else:
       return false
   node == b
+
+proc lineClear*(
+    space: TerrainSpace,
+    a, b: PathTile,
+    start, finish: tuple[x, z: int64],
+    unitsPerTile: int64,
+    walkable: PathWalkable = nil
+): bool =
+  ## Checks an exact segment against terrain and current tile blockers.
+  space.traceLine(a, b, start, finish, unitsPerTile, walkable, false)
+
+proc preciseLineClear(space: TerrainSpace, a, b: PathTile): bool =
+  ## Checks seams at corners while a caller validates exact prop shapes.
+  if not pathOpen(space, a, nil, true) or not pathOpen(space, b, nil, true):
+    return false
+  let
+    first = space.worldPathTile(a)
+    last = space.worldPathTile(b)
+  space.traceLine(
+    a, b,
+    (int64(first.x) * 2 + 1, int64(first.z) * 2 + 1),
+    (int64(last.x) * 2 + 1, int64(last.z) * 2 + 1),
+    2, nil, true
+  )
 
 proc lineClear*(
     space: TerrainSpace, a, b: PathTile, walkable: PathWalkable = nil
@@ -1101,9 +1164,9 @@ proc fillSmoothPath*(
           int64(cell.x) * unitsPerTile + unitsPerTile div 2,
           int64(cell.z) * unitsPerTile + unitsPerTile div 2
         )
-      if space.lineClear(
+      if space.traceLine(
         tiles[anchor], tiles[candidate], position, point,
-        unitsPerTile, walkable
+        unitsPerTile, walkable, clearance != nil
       ) and (clearance == nil or clearance(tiles[anchor], tiles[candidate])):
         reach = candidate
         destination = point

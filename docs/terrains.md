@@ -42,6 +42,13 @@ nonnegative per-cell costs. `clearance` checks precise obstacles such as narrow
 fences. Callbacks use `nimcall`, so they do not require allocating closures.
 `maxExpansions` and `partial` support budgeted searches.
 
+With `cutCorners` and `clearance`, the exact obstacle check decides whether
+a diagonal fits between props in the neighbouring cells. Smoothing with a
+clearance callback uses the same precise check instead of treating a narrow
+prop as a solid tile. Heights, missing surfaces, water, and disconnected seams
+still block both search edges and shortcuts. Pass a terrain-only `walkable`
+filter when the clearance callback owns prop collision checks.
+
 Smoothing checks the entire segment, requires both routes through an exact
 corner, and preserves ramp entrances and exits. It uses the same `walkable`
 filter as searching. The exact-origin overload accepts global integer

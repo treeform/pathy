@@ -45,6 +45,11 @@ proc negativeCost(layer, x, z: int): int32 {.nimcall.} =
   ## Supplies an invalid entry surcharge for API validation.
   -1
 
+proc diagonalClearance(first, last: PathTile): bool {.nimcall.} =
+  ## Models a narrow diagonal corridor between two corner obstacles.
+  first.layer == last.layer and
+    first.x == first.z and last.x == last.z
+
 echo "Testing terrain cliffs and disconnected seams"
 block:
   var layer = flatLayer(-3, -2, 4, 3)
@@ -142,6 +147,45 @@ block:
   doAssert not space.findTilePath(query).complete
   doAssert not space.lineClear(cell(0, 0), cell(1, 1), occupancy)
 
+echo "Testing precise corner obstacles still respect cliffs and breaks"
+block:
+  var layer = flatLayer(0, 0, 2, 2)
+  layer.tiles[1].flags = layer.tiles[1].flags or TileImpassable
+  layer.tiles[2].flags = layer.tiles[2].flags or TileImpassable
+  let space = newTerrainSpace([layer])
+  var query = PathQuery(
+    finishX: 1, finishZ: 1, neighbors: EightNeighbors,
+    cutCorners: true, clearance: diagonalClearance
+  )
+  let route = space.findTilePath(query)
+  doAssert route.complete
+  doAssert route.tiles == @[cell(0, 0), cell(1, 1)]
+  doAssert space.smoothPathTiles(
+    route.tiles, clearance = diagonalClearance
+  ) == route.tiles
+  activeWidth = 2
+  blocked = @[false, true, false, false]
+  doAssert space.smoothPathTiles(
+    route.tiles, occupancy, diagonalClearance
+  ).len == 0
+  doAssert not space.lineClear(cell(0, 0), cell(1, 1))
+  query.clearance = nil
+  doAssert not space.findTilePath(query).complete
+  query.clearance = diagonalClearance
+  layer.tiles[0].flags = layer.tiles[0].flags and not TileConnectedEast
+  space.update([layer])
+  doAssert not space.findTilePath(query).complete
+  doAssert space.smoothPathTiles(
+    route.tiles, clearance = diagonalClearance
+  ).len == 0
+  layer.tiles[0].flags = layer.tiles[0].flags or TileConnectedEast
+  layer.tiles[3].tops = [16'i16, 16, 16, 16]
+  space.update([layer])
+  doAssert not space.findTilePath(query).complete
+  doAssert space.smoothPathTiles(
+    route.tiles, clearance = diagonalClearance
+  ).len == 0
+
 echo "Testing landmarks preserve shortest costs through random breaks"
 block:
   var random = initRand(6721)
@@ -201,7 +245,25 @@ block:
     raised = true
   doAssert raised
 
-echo "Terrain tests passed"
+echo "Testing budgeted routes retain safe progress"
+block:
+  let space = newTerrainSpace([flatLayer(0, 0, 8, 8)])
+  for neighbors in PathNeighbors:
+    for acceleration in PathAcceleration:
+      var query = PathQuery(
+        finishX: 7, finishZ: 7, neighbors: neighbors,
+        acceleration: acceleration, maxExpansions: 2
+      )
+      doAssert not space.findTilePath(query).complete
+      doAssert space.findTilePath(query).tiles.len == 0
+      query.partial = true
+      let route = space.findTilePath(query)
+      doAssert not route.complete
+      doAssert route.expansions == 2
+      doAssert route.tiles.len > 1
+      doAssert route.tiles[0] == cell(0, 0)
+      for i in 1 ..< route.tiles.len:
+        doAssert space.lineClear(route.tiles[i - 1], route.tiles[i])
 
 echo "Testing large costs, malformed coordinates, and copied inputs"
 block:
@@ -223,3 +285,5 @@ block:
   except PathyError:
     raised = true
   doAssert raised
+
+echo "Terrain tests passed"
