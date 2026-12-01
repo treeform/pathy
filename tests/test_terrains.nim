@@ -287,3 +287,53 @@ block:
   doAssert raised
 
 echo "Terrain tests passed"
+
+echo "Testing flat path grids against callbacks"
+block:
+  let
+    width = 17
+    height = 14
+    cells = width * height
+  var
+    layer = flatLayer(3, -4, width, height)
+    passable = newSeq[uint8](cells)
+    blockers, holders: seq[int32]
+    tiles: seq[PathTile]
+    rng = initRand(572)
+  blockers.setLen(cells)
+  holders.setLen(cells)
+  activeWidth = width
+  blocked.setLen(cells)
+  for i in 0 ..< cells:
+    layer.tiles[i].flags =
+      if rand(rng, 16) == 0: TileExists
+      else: TileExists or TileConnectedEast or TileConnectedSouth
+  let space = newTerrainSpace([layer])
+  proc extra(layer, x, z: int): int32 {.nimcall.} =
+    let holder = holders[z * activeWidth + x]
+    if holder != 0 and holder != 5: 256 else: 0
+  for revision in 0 ..< 4:
+    for i in 0 ..< cells:
+      passable[i] = if rand(rng, 16) == 0: 0 else: 1
+      blockers[i] = if rand(rng, 16) == 0: 2 else: 0
+      holders[i] = if rand(rng, 10) == 0: rand(rng, 1 .. 8).int32 else: 0
+      blocked[i] = passable[i] != 1 or blockers[i] != 0
+    for ties in PathTieOrder:
+      for cutCorners in [false, true]:
+        for budget in [1, 13, 0]:
+          var query = PathQuery(
+            startX: rand(rng, 0 .. width - 1),
+            startZ: rand(rng, 0 .. height - 1),
+            finishX: rand(rng, 0 .. width - 1),
+            finishZ: rand(rng, 0 .. height - 1),
+            neighbors: EightNeighbors, partial: true,
+            orthogonalCost: 128, diagonalCost: 181,
+            maxExpansions: budget, tieOrder: ties, cutCorners: cutCorners)
+          let direct = space.fillFlatTilePath(query, passable, blockers,
+            holders, 5, 256, tiles)
+          query.walkable = occupancy
+          query.enterCost = extra
+          let callbacks = space.findTilePath(query)
+          doAssert direct.complete == callbacks.complete
+          doAssert direct.expansions == callbacks.expansions
+          doAssert tiles == callbacks.tiles

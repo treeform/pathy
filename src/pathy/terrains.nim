@@ -112,6 +112,8 @@ type
     nodeLayers, nodeXs, nodeZs: seq[int]
     nodePathXs, nodePathYs, nodePathZs: seq[int32]
     edgeKeys: seq[array[4, int32]]
+    adjacentMasks: seq[uint16]
+    packedFrontier, packedPriorities: seq[uint64]
     landmarkCosts: seq[seq[int64]]
     pathCosts: seq[int64]
     pathCameFrom: seq[int]
@@ -147,36 +149,45 @@ proc before(a, b: FrontierNode): bool {.inline.} =
     return a.order < b.order
   a.key < b.key
 
-proc push(space: TerrainSpace, node: FrontierNode) =
+proc before(a, b: uint64): bool {.inline.} =
+  a < b
+
+proc push[T](frontier: var seq[T], node: T) =
   ## Adds a frontier node while retaining the heap buffer across searches.
-  var index = space.frontier.len
-  space.frontier.add node
+  var index = frontier.len
+  frontier.add node
   while index > 0:
     let parent = (index - 1) div 2
-    if not before(node, space.frontier[parent]):
+    if not before(node, frontier[parent]):
       break
-    space.frontier[index] = space.frontier[parent]
+    frontier[index] = frontier[parent]
     index = parent
-  space.frontier[index] = node
+  frontier[index] = node
 
-proc pop(space: TerrainSpace): FrontierNode =
+proc pop[T](frontier: var seq[T]): T =
   ## Removes the least frontier node without allocating.
-  result = space.frontier[0]
-  let node = space.frontier[^1]
-  space.frontier.setLen(space.frontier.len - 1)
-  if space.frontier.len == 0:
+  result = frontier[0]
+  let node = frontier[^1]
+  frontier.setLen(frontier.len - 1)
+  if frontier.len == 0:
     return
   var index = 0
-  while index * 2 + 1 < space.frontier.len:
+  while index * 2 + 1 < frontier.len:
     var child = index * 2 + 1
-    if child + 1 < space.frontier.len and
-        before(space.frontier[child + 1], space.frontier[child]):
+    if child + 1 < frontier.len and
+        before(frontier[child + 1], frontier[child]):
       inc child
-    if not before(space.frontier[child], node):
+    if not before(frontier[child], node):
       break
-    space.frontier[index] = space.frontier[child]
+    frontier[index] = frontier[child]
     index = child
-  space.frontier[index] = node
+  frontier[index] = node
+
+proc push(space: TerrainSpace, node: FrontierNode) {.inline.} =
+  space.frontier.push(node)
+
+proc pop(space: TerrainSpace): FrontierNode {.inline.} =
+  space.frontier.pop()
 
 proc isSteep(firstDelta, secondDelta: int64): bool {.inline.} =
   ## Tests the fixed 55-degree limit for one eight-step tile triangle.
@@ -228,6 +239,8 @@ proc computeWalkable(space: TerrainSpace) =
   space.nodePathYs = newSeq[int32](totalNodes)
   space.nodePathZs = newSeq[int32](totalNodes)
   space.edgeKeys = newSeq[array[4, int32]](totalNodes)
+  space.adjacentMasks.setLen(0)
+  space.packedPriorities.setLen(0)
   for keys in space.edgeKeys.mitems:
     keys = [-2'i32, -2, -2, -2]
   space.pathCosts = newSeq[int64](totalNodes)
@@ -750,7 +763,29 @@ proc adjacentConnected(space: TerrainSpace, first, last, dx, dz: int): bool =
   viaX >= 0 and viaZ >= 0 and space.edgeKey(viaX, dirZ) == last and
     space.edgeKey(viaZ, dirX) == last
 
-proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
+proc adjacentMask(space: TerrainSpace, index, width, height: int): uint16 =
+  ## Caches the traversable center-to-center directions for a single floor.
+  result = space.adjacentMasks[index]
+  if result != 0: return
+  result = 256
+  let
+    x = space.nodeXs[index]
+    z = space.nodeZs[index]
+  for direction, offset in EightOffsets:
+    let
+      (dx, dz) = offset
+      nextX = x + dx
+      nextZ = z + dz
+    if nextX >= 0 and nextX < width and nextZ >= 0 and nextZ < height and
+        space.adjacentConnected(index, index + dz * width + dx, dx, dz):
+      result = result or (1'u16 shl direction)
+  space.adjacentMasks[index] = result
+
+proc searchEight(
+    space: TerrainSpace, query: PathQuery,
+    passable: openArray[uint8], blockers, occupants: openArray[int32],
+    ignoreOccupant, occupiedCost: int32, flat: static bool
+): PathKeys =
   ## Searches eight neighbours on one layer with caller-defined costs.
   let customWalk = not query.walkable.isNil
   let
@@ -775,7 +810,30 @@ proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
       int64(orthogonalCost),
       min(int64(diagonalCost), 2 * int64(orthogonalCost))
     )
-  if not allowed(query.startX, query.startZ):
+  when flat:
+    let
+      width = space.layers[0].width
+      height = space.layers[0].depth
+      offsets = [-width, 1 - width, 1, width + 1, width, width - 1, -1,
+        -width - 1]
+      packed = query.tieOrder == IndexedTies and
+        space.nodeXs.len.int64 + width.int64 + height.int64 <=
+        uint32.high.int64 div (diagonalCost.int64 + occupiedCost.int64)
+    template tileOpen(key: int): bool =
+      passable[key] == 1 and blockers[key] == 0
+    let startOpen = space.layerWalkable[0][startKey] and tileOpen(startKey)
+    if space.adjacentMasks.len == 0:
+      space.adjacentMasks.setLen(width * height)
+    if packed and space.packedPriorities.len == 0:
+      space.packedPriorities.setLen(width * height)
+    template enqueue(key: int, priority: int64) =
+      # Compare the ordinary (priority, tile key) order in one machine word.
+      let entry = (priority.uint64 shl 32) or key.uint64
+      space.packedPriorities[key] = entry
+      space.packedFrontier.push(entry)
+  else:
+    let startOpen = allowed(query.startX, query.startZ)
+  if not startOpen:
     space.pathResultKeys.setLen(0)
     return
   beginSearch(space)
@@ -792,17 +850,38 @@ proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
     found = false
     bestKey = startKey
     bestHeuristic = octile(startKey)
-  space.push(FrontierNode(priority: bestHeuristic, key: startKey))
+  template startHeap() =
+    space.push(FrontierNode(priority: bestHeuristic, key: startKey))
+  when flat:
+    if packed:
+      space.packedFrontier.setLen(0)
+      enqueue(startKey, bestHeuristic)
+    else: startHeap()
+    template pending(): bool =
+      if packed: space.packedFrontier.len > 0 else: space.frontier.len > 0
+  else:
+    startHeap()
+    template pending(): bool = space.frontier.len > 0
   space.pathSeen[startKey] = generation
   space.pathCosts[startKey] = 0
   space.pathCameFrom[startKey] = -1
-  while space.frontier.len > 0 and
+  while pending() and
       (query.maxExpansions == 0 or expansions < query.maxExpansions):
-    let popped = space.pop()
-    let index = popped.key
-    if space.pathSeen[index] != generation or
-        popped.cost != space.pathCosts[index]:
-      continue
+    var index: int
+    template popHeap() =
+      let popped = space.pop()
+      index = popped.key
+      if space.pathSeen[index] != generation or
+          popped.cost != space.pathCosts[index]:
+        continue
+    when flat:
+      if packed:
+        let entry = space.packedFrontier.pop()
+        index = int(uint32(entry and 0xffffffff'u64))
+        if entry != space.packedPriorities[index]:
+          continue
+      else: popHeap()
+    else: popHeap()
     inc expansions
     if index == goalKey:
       found = true
@@ -810,38 +889,51 @@ proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
     let
       x = space.nodeXs[index]
       z = space.nodeZs[index]
+    when flat:
+      let seams = space.adjacentMask(index, width, height)
     for offset in 0 ..< EightOffsets.len:
       let
         direction =
           if query.tieOrder == ReverseTies: (offset + 4) mod 8
           else: offset
         (dx, dz) = EightOffsets[direction]
-        nextX = x + dx
-        nextZ = z + dz
-      if not allowed(nextX, nextZ):
-        continue
-      if not query.cutCorners and dx != 0 and dz != 0 and
-          (not allowed(x + dx, z) or not allowed(x, z + dz)):
-        continue
-      let nextKey = nodeIndex(space, li, nextX, nextZ)
-      if query.clearance != nil:
-        let
-          first = PathTile(layer: li.int32, x: x.int32, z: z.int32)
-          last = PathTile(layer: li.int32, x: nextX.int32, z: nextZ.int32)
-          connected =
-            if query.cutCorners: space.preciseLineClear(first, last)
-            else: space.adjacentConnected(index, nextKey, dx, dz)
-        if not connected or not query.clearance(first, last):
+      when flat:
+        if (seams and (1'u16 shl direction)) == 0:
           continue
-      elif not space.adjacentConnected(index, nextKey, dx, dz):
-        continue
-      let
-        stepCost =
-          if dx != 0 and dz != 0: diagonalCost
-          else: orthogonalCost
-        extra =
-          if query.enterCost.isNil: 0'i32
+        let nextKey = index + offsets[direction]
+        if not tileOpen(nextKey) or (not query.cutCorners and dx != 0 and
+            dz != 0 and (not tileOpen(index + dx) or
+            not tileOpen(index + dz * width))):
+          continue
+        let
+          occupant = occupants[nextKey]
+          extra = if occupant == 0 or occupant == ignoreOccupant: 0'i32
+            else: occupiedCost
+      else:
+        let
+          nextX = x + dx
+          nextZ = z + dz
+        if not allowed(nextX, nextZ):
+          continue
+        if not query.cutCorners and dx != 0 and dz != 0 and
+            (not allowed(x + dx, z) or not allowed(x, z + dz)):
+          continue
+        let nextKey = nodeIndex(space, li, nextX, nextZ)
+        if query.clearance != nil:
+          let
+            first = PathTile(layer: li.int32, x: x.int32, z: z.int32)
+            last = PathTile(layer: li.int32, x: nextX.int32, z: nextZ.int32)
+            connected =
+              if query.cutCorners: space.preciseLineClear(first, last)
+              else: space.adjacentConnected(index, nextKey, dx, dz)
+          if not connected or not query.clearance(first, last):
+            continue
+        elif not space.adjacentConnected(index, nextKey, dx, dz):
+          continue
+        let extra = if query.enterCost.isNil: 0'i32
           else: query.enterCost(li, nextX, nextZ)
+      let stepCost = if dx != 0 and dz != 0: diagonalCost
+        else: orthogonalCost
       if extra < 0:
         raise newException(
           PathyError, "Terrain entry costs cannot be negative."
@@ -860,11 +952,16 @@ proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
             nextKey < bestKey)):
         bestHeuristic = guess
         bestKey = nextKey
-      inc discovery
-      let order = if query.tieOrder == IndexedTies: nextKey else: discovery
-      space.push(FrontierNode(
-        priority: nextCost + guess, cost: nextCost, order: order, key: nextKey
-      ))
+      template pushHeap() =
+        inc discovery
+        let order = if query.tieOrder == IndexedTies: nextKey else: discovery
+        space.push(FrontierNode(
+          priority: nextCost + guess, cost: nextCost, order: order, key: nextKey
+        ))
+      when flat:
+        if packed: enqueue(nextKey, nextCost + guess)
+        else: pushHeap()
+      else: pushHeap()
   result.expansions = expansions
   result.complete = found
   if not found and not query.partial:
@@ -872,10 +969,8 @@ proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
     return
   reconstruct(space, startKey, if found: goalKey else: bestKey)
 
-proc searchPath(space: TerrainSpace, query: PathQuery): PathKeys =
-  ## Runs A* for the requested neighbour set and returns node keys from
-  ## start to finish. Both graphs share one scratch; the public path procs
-  ## are thin projections of this.
+proc validateCosts(query: PathQuery) =
+  ## Rejects costs or budgets that are incompatible with the search.
   if query.orthogonalCost < 0 or query.diagonalCost < 0 or
       query.maxExpansions < 0:
     raise newException(PathyError, "Path costs and budgets cannot be negative.")
@@ -884,6 +979,10 @@ proc searchPath(space: TerrainSpace, query: PathQuery): PathKeys =
     else: PathUnitsPerTile
   if query.diagonalCost > 0 and query.diagonalCost < cardinalCost:
     raise newException(PathyError, "Diagonal cost must cover a cardinal step.")
+
+proc searchPath(space: TerrainSpace, query: PathQuery): PathKeys =
+  ## Runs A* for the requested neighbour set using shared scratch.
+  validateCosts(query)
   if not inLayer(space, query.startLayer, query.startX, query.startZ) or
       not inLayer(space, query.finishLayer, query.finishX, query.finishZ):
     space.pathResultKeys.setLen(0)
@@ -895,7 +994,7 @@ proc searchPath(space: TerrainSpace, query: PathQuery): PathKeys =
     if query.startLayer != query.finishLayer:
       space.pathResultKeys.setLen(0)
       return
-    searchEight(space, query)
+    searchEight(space, query, [], [], [], 0, 0, false)
 
 proc worldPathTile(
     space: TerrainSpace, tile: PathTile
@@ -1103,11 +1202,10 @@ proc lineClear*(
     walkable
   )
 
-proc fillTilePath*(
-    space: TerrainSpace, query: PathQuery, tiles: var seq[PathTile]
+proc writeTiles(
+    space: TerrainSpace, found: PathKeys, tiles: var seq[PathTile]
 ): PathSearch =
-  ## Fills tiles for a search. Reuses `tiles` capacity.
-  let found = searchPath(space, query)
+  ## Projects the reusable search result to caller-owned tile storage.
   result.complete = found.complete
   result.expansions = found.expansions
   tiles.setLen(space.pathResultKeys.len)
@@ -1117,6 +1215,36 @@ proc fillTilePath*(
       x: int32(space.nodeXs[key]),
       z: int32(space.nodeZs[key])
     )
+
+proc fillTilePath*(
+    space: TerrainSpace, query: PathQuery, tiles: var seq[PathTile]
+): PathSearch =
+  ## Fills tiles for a search. Reuses `tiles` capacity.
+  space.writeTiles(searchPath(space, query), tiles)
+
+proc fillFlatTilePath*(
+    space: TerrainSpace, query: PathQuery,
+    passable: openArray[uint8], blockers, occupants: openArray[int32],
+    ignoreOccupant, occupiedCost: int32, tiles: var seq[PathTile]
+): PathSearch =
+  ## Runs the same eight-neighbour search over one floor's tile grids.
+  ## A passable byte of 1 and zero blocker allow entry. Nonzero occupants
+  ## other than ignoreOccupant only add the supplied cost.
+  validateCosts(query)
+  if space.layers.len != 1 or query.startLayer != 0 or query.finishLayer != 0 or
+      query.neighbors != EightNeighbors or query.walkable != nil or
+      query.enterCost != nil or query.clearance != nil or occupiedCost < 0:
+    raise newException(PathyError, "Flat search requires one layer and tile grids.")
+  let cells = space.layers[0].tiles.len
+  if passable.len != cells or blockers.len != cells or occupants.len != cells:
+    raise newException(PathyError, "Flat search grids must match the layer.")
+  if not inLayer(space, 0, query.startX, query.startZ) or
+      not inLayer(space, 0, query.finishX, query.finishZ):
+    tiles.setLen(0)
+    return
+  let found = searchEight(space, query, passable, blockers, occupants,
+    ignoreOccupant, occupiedCost, true)
+  space.writeTiles(found, tiles)
 
 proc findTilePath*(space: TerrainSpace, query: PathQuery): PathSearch =
   ## Runs A* with the given neighbour set, walkability, and budget.
