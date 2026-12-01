@@ -737,6 +737,19 @@ proc lineClear*(
 ): bool
   ## Checks cell centers against terrain seams and runtime tile blockers.
 
+proc adjacentConnected(space: TerrainSpace, first, last, dx, dz: int): bool =
+  ## Traverses the cached seams for an adjacent center-to-center step.
+  let
+    dirX = if dx > 0: 0 else: 2
+    dirZ = if dz > 0: 1 else: 3
+  if dx == 0: return space.edgeKey(first, dirZ) == last
+  if dz == 0: return space.edgeKey(first, dirX) == last
+  let
+    viaX = space.edgeKey(first, dirX)
+    viaZ = space.edgeKey(first, dirZ)
+  viaX >= 0 and viaZ >= 0 and space.edgeKey(viaX, dirZ) == last and
+    space.edgeKey(viaZ, dirX) == last
+
 proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
   ## Searches eight neighbours on one layer with caller-defined costs.
   let customWalk = not query.walkable.isNil
@@ -788,7 +801,7 @@ proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
     let popped = space.pop()
     let index = popped.key
     if space.pathSeen[index] != generation or
-        popped.priority != space.pathCosts[index] + octile(index):
+        popped.cost != space.pathCosts[index]:
       continue
     inc expansions
     if index == goalKey:
@@ -805,27 +818,24 @@ proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
         (dx, dz) = EightOffsets[direction]
         nextX = x + dx
         nextZ = z + dz
-      if not inLayer(space, li, nextX, nextZ) or not allowed(nextX, nextZ):
+      if not allowed(nextX, nextZ):
         continue
       if not query.cutCorners and dx != 0 and dz != 0 and
           (not allowed(x + dx, z) or not allowed(x, z + dz)):
         continue
-      let first = PathTile(layer: li.int32, x: x.int32, z: z.int32)
-      let last = PathTile(layer: li.int32, x: nextX.int32, z: nextZ.int32)
-      let connected =
-        if query.cutCorners and query.clearance != nil:
-          space.preciseLineClear(first, last)
-        else:
-          space.lineClear(first, last)
-      if not connected:
-        continue
-      if query.clearance != nil and not query.clearance(
-        PathTile(layer: li.int32, x: x.int32, z: z.int32),
-        PathTile(layer: li.int32, x: nextX.int32, z: nextZ.int32)
-      ):
+      let nextKey = nodeIndex(space, li, nextX, nextZ)
+      if query.clearance != nil:
+        let
+          first = PathTile(layer: li.int32, x: x.int32, z: z.int32)
+          last = PathTile(layer: li.int32, x: nextX.int32, z: nextZ.int32)
+          connected =
+            if query.cutCorners: space.preciseLineClear(first, last)
+            else: space.adjacentConnected(index, nextKey, dx, dz)
+        if not connected or not query.clearance(first, last):
+          continue
+      elif not space.adjacentConnected(index, nextKey, dx, dz):
         continue
       let
-        nextKey = nodeIndex(space, li, nextX, nextZ)
         stepCost =
           if dx != 0 and dz != 0: diagonalCost
           else: orthogonalCost
@@ -853,7 +863,7 @@ proc searchEight(space: TerrainSpace, query: PathQuery): PathKeys =
       inc discovery
       let order = if query.tieOrder == IndexedTies: nextKey else: discovery
       space.push(FrontierNode(
-        priority: nextCost + guess, order: order, key: nextKey
+        priority: nextCost + guess, cost: nextCost, order: order, key: nextKey
       ))
   result.expansions = expansions
   result.complete = found
