@@ -890,32 +890,43 @@ proc searchEight(
       x = space.nodeXs[index]
       z = space.nodeZs[index]
     when flat:
-      let seams = space.adjacentMask(index, width, height)
+      let
+        seams = space.adjacentMask(index, width, height)
+        currentCost = space.pathCosts[index]
     for offset in 0 ..< EightOffsets.len:
       let
         direction =
           if query.tieOrder == ReverseTies: (offset + 4) mod 8
           else: offset
         (dx, dz) = EightOffsets[direction]
+        diagonal = dx != 0 and dz != 0
+        stepCost = if diagonal: diagonalCost else: orthogonalCost
       when flat:
         if (seams and (1'u16 shl direction)) == 0:
           continue
-        let nextKey = index + offsets[direction]
-        if not tileOpen(nextKey) or (not query.cutCorners and dx != 0 and
-            dz != 0 and (not tileOpen(index + dx) or
-            not tileOpen(index + dz * width))):
-          continue
         let
-          occupant = occupants[nextKey]
-          extra = if occupant == 0 or occupant == ignoreOccupant: 0'i32
-            else: occupiedCost
+          nextKey = index + offsets[direction]
+          seen = space.pathSeen[nextKey] == generation
+          baseCost = currentCost + int64(stepCost)
+        # Occupancy only adds cost, so a dominated step needs no grid reads.
+        if seen and space.pathCosts[nextKey] <= baseCost:
+          continue
+        if not tileOpen(nextKey) or (not query.cutCorners and diagonal and
+            (not tileOpen(index + dx) or not tileOpen(index + dz * width))):
+          continue
+        let occupant = occupants[nextKey]
+        var nextCost = baseCost
+        if occupant != 0 and occupant != ignoreOccupant:
+          nextCost += occupiedCost
+          if seen and space.pathCosts[nextKey] <= nextCost:
+            continue
       else:
         let
           nextX = x + dx
           nextZ = z + dz
         if not allowed(nextX, nextZ):
           continue
-        if not query.cutCorners and dx != 0 and dz != 0 and
+        if not query.cutCorners and diagonal and
             (not allowed(x + dx, z) or not allowed(x, z + dz)):
           continue
         let nextKey = nodeIndex(space, li, nextX, nextZ)
@@ -932,16 +943,14 @@ proc searchEight(
           continue
         let extra = if query.enterCost.isNil: 0'i32
           else: query.enterCost(li, nextX, nextZ)
-      let stepCost = if dx != 0 and dz != 0: diagonalCost
-        else: orthogonalCost
-      if extra < 0:
-        raise newException(
-          PathyError, "Terrain entry costs cannot be negative."
-        )
-      let nextCost = space.pathCosts[index] + int64(stepCost) + int64(extra)
-      if space.pathSeen[nextKey] == generation and
-          space.pathCosts[nextKey] <= int64(nextCost):
-        continue
+        if extra < 0:
+          raise newException(
+            PathyError, "Terrain entry costs cannot be negative."
+          )
+        let nextCost = space.pathCosts[index] + int64(stepCost) + int64(extra)
+        if space.pathSeen[nextKey] == generation and
+            space.pathCosts[nextKey] <= nextCost:
+          continue
       space.pathSeen[nextKey] = generation
       space.pathCosts[nextKey] = int64(nextCost)
       space.pathCameFrom[nextKey] = index
